@@ -106,3 +106,7 @@ WarmupCount=3
 |                                |          |                   |                   |                  |       |         |      |            |           |             |             |
 | ZeroAllocLogger_LogUtf8Bytes   | ?        |          78.52 ns |         340.52 ns |        18.665 ns |  0.21 |    0.04 |    1 |          - |         - |           - |        0.00 |
 | NetLogger_LogUtf8Bytes         | ?        |         373.72 ns |          12.40 ns |         0.680 ns |  1.00 |    0.00 |    2 |     0.0319 |         - |       536 B |        1.00 |
+
+## License
+
+Distributed under the [Apache License, Version 2.0](LICENSE). Earlier versions retain their original licenses.
