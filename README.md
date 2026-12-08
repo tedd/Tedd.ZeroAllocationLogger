@@ -1,112 +1,140 @@
 # Tedd.ZeroAllocationLogger
 
-## Zero allocating file logger
+High-throughput, allocation-free-in-steady-state logging to memory-mapped files. Supports UTF-8 text, atomic multi-field writes, and compact schema-based binary events.
 
-Uses native memory mapping of log file and various techniques do a fully allocation free buffered write to log file.
+[![NuGet](https://img.shields.io/nuget/v/Tedd.ZeroAllocationLogger.svg)](https://www.nuget.org/packages/Tedd.ZeroAllocationLogger)
 
-## Use case
+## Install
 
-This library is for very special use cases where you want to completely avoid heap allocations. Normally writing logs involves a lot of temporary string allocations. Though these are short lived and quickly cleaned up by the GC, they do add overhead to your application. This library is severely limited, only providing the most basic of logging functionality, but does not allocate anything and minimizes memory copying.
-
-## How it works
-
-Use the operating system memory paging system to map the log file into the applications memory area. This creates a virtual 1-1 mapping between the applications memory and the file on disk.
-
-Write-commands for data types uses various techniques to write directly to this memory area. For instance an Int32 will be written as its string representation "-12345", not its underlying bytes. Since the string representation is variable length, a stack allocated buffer is used for temporary write, then the bytes are copied to memory area.
-
-This means you have to make one write call per datatype. If you are doing multithreading you should fetch a lock object to ensure consistency in the writes.
-
-## Buffered write
-
-You can't tail this log file.
-
-Why? Once file is opened, its size is immediately extended by 128MB (sparse records). If log has >65MB appended it will extend the file size with another 65MB. Once file is closed, whatever slack at the end of the file remains will be released. Since tail looks at file size, not content, it will not be able to follow the logs.
-
-File is flushed when 6.4MB of data has been written to it, and when it is closed.
-
-## Examples
-
-### Opening and closing file
-
-```c#
-Log.Open("Log.txt");
-Log.WriteDateTimeStamp();
-Log.WriteLine(" Hello"u8);
-Log.Close();
+```shell
+dotnet add package Tedd.ZeroAllocationLogger
 ```
 
-Note that the file is opened as shared, other applications can read from it while it is being used. But you can't open it for shared from within the same process as you are writing with.
+Targets .NET 9 and .NET 10. Binary serialization uses [Tedd.SpanUtils](https://github.com/tedd/Tedd.SpanUtils) 2.0.0.
 
-### Strings
+## UTF-8 logging
 
-Strings may cause allocation (if they are more than 1024 bytes), so they are tagged as experimental. They also have to be converted from Unicode to bytes, causing extra processing and extra copy operations.
+```csharp
+using Tedd.ZeroAllocationLogger;
 
-You need to explicitly disable the check for writing a string.
+using var logger = new Logger();
+logger.Open("application.log");
 
-```c#
-#pragma warning disable LOG_ALLOCATES
-Log.WriteLine("Test");
-#pragma warning restore LOG_ALLOCATES
-```
+// UTF-8 literals skip UTF-16 transcoding.
+logger.WriteLine("Application started"u8);
 
-Instead consider using u8 datatype which avoids both allocation and Unicode conversion:
+// Existing strings and character spans encode directly into the file.
+logger.WriteLine("Unicode: 日本語 😀");
 
-```c#
-Log.WriteLine("Test"u8);
-```
-
-### Thread safety
-
-If you are writing to log with multiple threads you may want to lock the log. This will block other threads while the writing happens, so keep it short.
-
-```c#
-using (Log.AcquireScopedLock())
+// No boxing or intermediate strings. One scope keeps the entire entry together.
+using (logger.AcquireScopedLock())
 {
-    Log.WriteDateTimeStamp(DateTime.UtcNow);
-	Log.Write("Client "u8);
-	Log.Write(socket.RemoteEndPoint);
-	Log.WriteLine(" connected.");
+    logger.WriteDateTimeStamp(DateTime.UtcNow);
+    logger.Write("Client "u8);
+    logger.Write(12345);
+    logger.WriteSpace();
+    logger.WriteLine("connected"u8);
+}
+
+logger.Flush();
+```
+
+Use the static `Log` facade for one process-wide destination or instantiate independent `Logger` objects for different files. Always close or dispose them. Opening an existing file appends; reopening a logger closes its previous file first.
+
+Supported text overloads include byte spans, char spans, strings, signed and unsigned integers, floating-point numbers, decimal, Boolean, char, IPv4/IPv6/DNS endpoints and date/time formats. A single write or line is mutually exclusive with other writers; a scoped lock groups multiple calls into one indivisible sequence with respect to other writers. A lock scope is synchronous, thread-affine and must not be copied or held across an await.
+
+## Compact structured binary logging
+
+Use a stable event ID to identify an application-defined field schema. No per-event field names, strings for numeric values, reflection, or boxing.
+
+```csharp
+using Tedd.ZeroAllocationLogger;
+
+using var logger = new Logger();
+logger.Open("events.bin");
+
+// Allocate once per producer, outside the hot loop.
+Span<byte> buffer = stackalloc byte[256];
+var entry = new BinaryLogRecord(buffer, eventId: 42, utcTicks: DateTime.UtcNow.Ticks);
+entry.Write(12345);               // Int32, little endian
+entry.Write(12.75);               // Double, little endian
+entry.Write("connected");         // Length-prefixed UTF-8
+entry.WriteVInt(300);              // Compact unsigned EBML data integer
+entry.Write("payload"u8);         // Length-prefixed bytes
+logger.WriteRecord(in entry);      // One atomic framed write
+```
+
+A binary record is a stack-only builder backed by your supplied buffer. A too-small buffer throws; discard the partial record rather than logging it. Build a new record for each event (reusing the buffer is safe after WriteRecord returns). Keep binary and text logs in separate files.
+
+### Decode
+
+```csharp
+using Tedd;
+using Tedd.ZeroAllocationLogger;
+
+ReadOnlySpan<byte> remaining = File.ReadAllBytes("events.bin");
+while (BinaryLogReader.TryRead(ref remaining, out uint id, out long ticks, out var fields))
+{
+    if (id != 42) continue; // Can skip unknown schemas.
+    var reader = new ReadOnlySpanStream(fields);
+    int client = reader.ReadInt32LE();
+    double duration = reader.ReadDoubleLE();
+    string state = reader.ReadSizedString(); // Allocates the decoded string.
+    ulong count = reader.ReadVInt().Value;
+    ReadOnlySpan<byte> payload = reader.ReadSizedReadOnlySpan();
 }
 ```
 
-# Benchmarks
+The framing reader itself does not allocate. For large files, use an externally managed memory-mapped span or read frames in chunks instead of loading the entire file. TryRead returns false without advancing for incomplete or invalid-length framing; it does not validate event-specific fields.
 
-Using this logger is a tradeoff between features and speed. Serilog is very fast, and I do recommend using it over this library.
+### Binary wire format (version 1)
 
-That being said, this library clocks in at 3-5 times faster than Serilog through the Microsoft ILogger interface (buffered write).
+| Field | Encoding |
+|---|---|
+| Payload length | 4-byte little-endian signed Int32, excluding the length itself |
+| Event ID | 4-byte little-endian UInt32 |
+| UTC ticks | 8-byte little-endian Int64, .NET DateTime ticks |
+| Fields | Application schema, in write order |
 
+All numeric fields use fixed-width little-endian SpanUtils encoding, apart from explicitly chosen VInt values (1–8 bytes). Strings and byte spans use SpanUtils WriteSized: a compact byte-count prefix followed by the bytes. Boolean, char, Guid, and decimal follow the corresponding SpanUtils encodings. There is no global file header or schema registry; version and evolve event IDs in your application. The minimum frame is 16 bytes.
+
+## Performance and durability contract
+
+- Logging writes directly to mapped memory. UTF-16 strings are transcoded directly into the destination without renting or allocating a temporary buffer.
+- File ownership and position are synchronized with a dedicated lock, including growth, flush and close. No asynchronous queue is needed.
+- Constructor parameters control minimum map growth (default 64 MiB) and the automatic flush interval in bytes (default 6,553,600; zero disables automatic flush). Larger growth reduces remaps at the cost of more reserved file space.
+- Zero managed allocation refers to successful, warmed-up writes within an existing mapping, including record creation in caller-owned buffers. Opening, mapping growth, disposal, exceptions, contention-related runtime initialization, reading content, and caller-created strings are **not** part of that guarantee.
+- Mapped writes are buffered and are not a per-event durable disk commit. Flush requests writeback. Closing truncates unused mapping space. A crash can leave trailing reserved space or an incomplete record; text logs are not compatible with ordinary tail tools while open. Use the logical Length while the logger is open.
+- Writes after close throw InvalidOperationException; closing an already closed logger is safe. EndPoint formatting supports DNS and IP endpoints; logger endpoint text uses a bounded 1024-byte temporary stack buffer.
+- This is a synchronous local-file logger, not a distributed logging framework. Use external file rotation and retention policies appropriate to your application.
+
+## Validation and benchmark
+
+Run the test suite with coverage:
+
+```shell
+dotnet test src/Tedd.ZeroAllocationLogger.Tests -c Release --collect "XPlat Code Coverage"
 ```
 
-BenchmarkDotNet v0.15.1, Windows 11 (10.0.26100.4061/24H2/2024Update/HudsonValley)
-Unknown processor
-.NET SDK 9.0.300
-  [Host]         : .NET 9.0.5 (9.0.525.21509), X64 RyuJIT AVX2 [AttachedDebugger]
-  ShortRunConfig : .NET 9.0.5 (9.0.525.21509), X64 RyuJIT AVX2
+The release suite exercises text and binary encoding, all public overloads, parallel writes, growth, append/reopen, invalid records, exception cleanup, and steady-state managed allocations. Local .NET 10.0.15 release run: 38 passed; 330/330 instrumented lines and 70/70 branches covered.
 
-Job=ShortRunConfig  IterationCount=3  LaunchCount=1  
-WarmupCount=3  
+An independent DotNetLab 1.1.0 live benchmark harness is provided in `benchmarks/DotNetLab`. Build it with the installed DotNetLab binaries (override DotNetLabBin for another installation). With no arguments it executes a warmed-up million-event timing and allocation smoke test:
 
+```shell
+dotnet run --project benchmarks/DotNetLab -c Release
 ```
-| Method                         | numTasks | Mean              | Error             | StdDev           | Ratio | RatioSD | Rank | Gen0       | Gen1      | Allocated   | Alloc Ratio |
-|------------------------------- |--------- |------------------:|------------------:|-----------------:|------:|--------:|-----:|-----------:|----------:|------------:|------------:|
-| ZeroAllocLogger_ComplexMessage | ?        |         289.36 ns |         696.48 ns |        38.176 ns |  0.33 |    0.04 |    1 |          - |         - |           - |        0.00 |
-| NetLogger_ComplexMessage       | ?        |         876.48 ns |         611.17 ns |        33.500 ns |  1.00 |    0.05 |    2 |     0.0572 |         - |       968 B |        1.00 |
-|                                |          |                   |                   |                  |       |         |      |            |           |             |             |
-| ZeroAllocLogger_LogInt         | ?        |         207.99 ns |       2,351.47 ns |       128.892 ns |  0.55 |    0.30 |    1 |          - |         - |           - |        0.00 |
-| NetLogger_LogInt               | ?        |         378.14 ns |          20.50 ns |         1.124 ns |  1.00 |    0.00 |    2 |     0.0319 |         - |       536 B |        1.00 |
-|                                |          |                   |                   |                  |       |         |      |            |           |             |             |
-| Multithreaded_ZeroAllocLogger  | 100000   |  12,887,498.96 ns |  32,417,771.33 ns | 1,776,927.443 ns |  0.33 |    0.04 |    1 |          - |         - |     11952 B |       0.000 |
-| Multithreaded_NetLogger        | 100000   |  39,373,289.74 ns |   5,718,814.10 ns |   313,467.499 ns |  1.00 |    0.01 |    2 |  3230.7692 |  230.7692 |  53612634 B |       1.000 |
-|                                |          |                   |                   |                  |       |         |      |            |           |             |             |
-| Multithreaded_ZeroAllocLogger  | 1000000  |  92,837,614.29 ns | 100,821,689.42 ns | 5,526,377.027 ns |  0.24 |    0.01 |    1 |          - |         - |     11955 B |       0.000 |
-| Multithreaded_NetLogger        | 1000000  | 392,107,766.67 ns |  19,836,275.10 ns | 1,087,293.177 ns |  1.00 |    0.00 |    2 | 32000.0000 | 1000.0000 | 536011176 B |       1.000 |
-|                                |          |                   |                   |                  |       |         |      |            |           |             |             |
-| ZeroAllocLogger_LogString      | ?        |          98.53 ns |         390.85 ns |        21.424 ns |  0.29 |    0.06 |    1 |          - |         - |           - |        0.00 |
-| NetLogger_LogString            | ?        |         334.41 ns |          11.81 ns |         0.647 ns |  1.00 |    0.00 |    2 |     0.0272 |         - |       456 B |        1.00 |
-|                                |          |                   |                   |                  |       |         |      |            |           |             |             |
-| ZeroAllocLogger_LogUtf8Bytes   | ?        |          78.52 ns |         340.52 ns |        18.665 ns |  0.21 |    0.04 |    1 |          - |         - |           - |        0.00 |
-| NetLogger_LogUtf8Bytes         | ?        |         373.72 ns |          12.40 ns |         0.680 ns |  1.00 |    0.00 |    2 |     0.0319 |         - |       536 B |        1.00 |
+
+To expose its registered logger scenario to DotNetLab, pass a workspace directory as the sole argument. Use live_benchmark with variants text and binary; each batch creates a new mapped file outside the timed window and validates its final logical length.
+
+Exploratory DotNetLab 1.1.0 measurements on Windows x64 / .NET 10.0.15, 15 samples per variant, flush disabled, within an existing 128 MiB mapping:
+
+| Path | Mean ns/event | Approx. events/s | Managed thread B/event |
+|---|---:|---:|---:|
+| UTF-8 text (12 bytes plus newline) | 46.92 | 21.3 million | 0 |
+| Binary (event ID, ticks, Int32, UTF-8 field) | 113.51 | 8.8 million | 0 |
+
+These are different workloads, not a speedup comparison. DotNetLab flagged timing variability/drift; the results are descriptive, not stable performance guarantees. Neither includes setup, remapping, periodic flush or final durable I/O.
 
 ## License
 
-Distributed under the [Apache License, Version 2.0](LICENSE). Earlier versions retain their original licenses.
+[Apache License, Version 2.0](LICENSE). Earlier versions retain their original licenses.

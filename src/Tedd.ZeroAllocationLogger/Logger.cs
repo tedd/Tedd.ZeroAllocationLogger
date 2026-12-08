@@ -1,330 +1,212 @@
-﻿using System;
 using System.Buffers;
 using System.Buffers.Text;
-using System.Diagnostics.CodeAnalysis;
-using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
-using System.Threading;
 
 namespace Tedd.ZeroAllocationLogger;
 
-/// <summary>
-/// A high-performance, thread-safe logger using a cached pointer to a memory-mapped file.
-/// This implementation uses System.Threading.Lock and provides a disposable token for atomic multi-write operations.
-/// Note: Requires compilation with the <AllowUnsafeBlocks>true</AllowUnsafeBlocks> project setting.
-/// </summary>
-public unsafe class Logger
+/// <summary>Thread-safe, buffered memory-mapped file logger. Writes are allocation-free in steady state.</summary>
+public sealed unsafe class Logger : IDisposable
 {
-    private string? _filePath;
+    private readonly Lock _lock = new();
+    private readonly int _growthSize;
+    private readonly int _flushThreshold;
+    private readonly Func<FileStream, long, MemoryMappedFile> _mappingFactory;
+    private FileStream? _file;
     private MemoryMappedFile? _mmf;
     private MemoryMappedViewAccessor? _accessor;
-    private byte* _basePtr = null; // The cached base pointer.
+    private byte* _basePtr;
+    private long _capacity, _position, _unflushedBytes;
+    private static readonly byte[] NewLineBytes = Encoding.UTF8.GetBytes(Environment.NewLine);
 
-    private long _capacity;
-    private long _position;
-    private int _unflushedBytes;
-    private long _remapAt;
+    public Logger() : this(64 * 1024 * 1024, 6_553_600) { }
 
-    private readonly System.Threading.Lock _lock = new(); // Use the new, dedicated Lock object from .NET 9 for optimized locking.
-    private readonly ReadOnlyMemory<byte> NewLineBytes = Encoding.UTF8.GetBytes(Environment.NewLine).AsMemory();
-    private readonly ReadOnlyMemory<byte> TrueBytes = "True"u8.ToArray().AsMemory();
-    private readonly ReadOnlyMemory<byte> FalseBytes = "False"u8.ToArray().AsMemory();
-    private readonly ReadOnlyMemory<byte> SPACE = " "u8.ToArray().AsMemory();
+    /// <param name="growthSize">Minimum mapping growth in bytes.</param>
+    /// <param name="flushThreshold">Bytes between automatic flushes; zero disables automatic flushing.</param>
+    public Logger(int growthSize, int flushThreshold = 6_553_600)
+        : this(growthSize, flushThreshold, CreateMapping) { }
 
+    // Mapping is isolated to the cold path, permitting deterministic I/O fault testing.
+    internal Logger(int growthSize, int flushThreshold, Func<FileStream, long, MemoryMappedFile> mappingFactory)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(growthSize);
+        ArgumentOutOfRangeException.ThrowIfNegative(flushThreshold);
+        _growthSize = growthSize;
+        _flushThreshold = flushThreshold;
+        _mappingFactory = mappingFactory;
+    }
+
+    public long Length { get { lock (_lock) return _position; } }
+    public bool IsOpen { get { lock (_lock) return _file != null; } }
+
+    /// <summary>Open or append to a file. Closes any previously opened file first.</summary>
     public void Open(string filePath)
     {
-        _filePath = filePath;
-        if (string.IsNullOrWhiteSpace(filePath))
-            throw new ArgumentException("File path cannot be null or whitespace.", nameof(filePath));
-
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         lock (_lock)
         {
-            var newFileSize = GetMemoryMappedFileAllocationSize(filePath);
-            OpenMemoryMapped(filePath, newFileSize);
-
-            AppDomain.CurrentDomain.ProcessExit -= OnProcessExit; // Unsubscribe first to prevent duplicates
-            AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
-        }
-    }
-
-    public void Close()
-    {
-        CloseMemoryMapped();
-    }
-
-    private static long SafeGetFileLength(string filePath)
-    {
-        var fi = new FileInfo(filePath);
-        if (fi.Exists)
-            return fi.Length;
-        return 0;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static long GetMemoryMappedFileAllocationSize(string filePath) => SafeGetFileLength(filePath) + Constants.FlushBeforeRemappingSafety;
-
-
-    #region Locking
-
-    /// <summary>
-    /// A disposable token representing an acquired lock for atomic logging operations.
-    /// Use with a 'using' statement to ensure the lock is always released.
-    /// </summary>
-#pragma warning disable CA1815
-#pragma warning disable CA1034
-    public readonly struct ScopedLockToken(Lock @lock) : IDisposable
-#pragma warning restore CA1034
-#pragma warning restore CA1815
-    {
-        public void Dispose()
-        {
-            @lock.Exit();
-        }
-    }
-
-    /// <summary>
-    /// Acquires a lock for a transactional scope, allowing multiple writes to be treated as an atomic operation.
-    /// </summary>
-    /// <returns>A disposable token that releases the lock upon disposal.</returns>
-    public ScopedLockToken AcquireScopedLock()
-    {
-        _lock.Enter();
-        return new ScopedLockToken(_lock);
-    }
-
-    #endregion
-
-    #region Write
-    // The core write method is now significantly leaner.
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Write(ReadOnlySpan<byte> data)
-    {
-        InternalWrite(data);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void WriteSpace() => InternalWrite(SPACE.Span);
-
-    private void InternalWrite(ReadOnlySpan<byte> data)
-    {
-        if (data.IsEmpty) return;
-
-        //lock (_lock)
-        {
-            //EnsureInitialized();
-            //if (_position + data.Length > _capacity)
-            //{
-            //    _position = 0; // Circular buffer
-            //}
-            if (_position + data.Length > _capacity)
-#pragma warning disable CA2201
-                throw new OutOfMemoryException(
-                    $"Log line would exceed the memory mapped file capacity: Current position {_position} + data.Length {data.Length} = {_position + data.Length} > capacity {_capacity}");
-#pragma warning restore CA2201
-
-            // Directly use the cached pointer.
-            byte* destinationPtr = _basePtr + _position;
-            var destinationSpan = new Span<byte>(destinationPtr, data.Length);
-            data.CopyTo(destinationSpan);
-
-            //_position += data.Length;
-            Interlocked.Add(ref _position, data.Length);
-
-            //_unflushedBytes += data.Length;
-            Interlocked.Add(ref _unflushedBytes, data.Length);
-            CheckFlushThreshold();
-        }
-    }
-
-    #region Lifecycle and Helper Methods
-    private void OnProcessExit(object? sender, EventArgs e) => Dispose();
-
-    public void Dispose()
-    {
-        Dispose(true);
-    }
-
-    private void Dispose(bool disposing)
-    {
-        if (disposing)
-        {
-            CloseMemoryMapped();
-        }
-    }
-    #endregion
-
-    #region Open/Close Memory Mapped File
-    private void OpenMemoryMapped(string filePath, long maxSizeInBytes)
-    {
-        // Dispose of existing resources before re-initializing.
-        lock (_lock)
-        {
-            CloseMemoryMapped();
-
-            _capacity = maxSizeInBytes;
-            _position = SafeGetFileLength(filePath);
-            _unflushedBytes = 0;
-            _remapAt = _position + Constants.FlushBeforeRemapping; // Remap when we exceed this size.
-
+            Close();
+            _file = new FileStream(filePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+            _position = _file.Length;
             try
             {
-                using var fileStream = new FileStream(
-                    filePath,
-                    FileMode.OpenOrCreate,
-                    FileAccess.ReadWrite,
-                    FileShare.Read); // Allow other processes to read the file
-
-                _mmf = MemoryMappedFile.CreateFromFile(
-                    fileStream,
-                    null, // mapName
-                    _capacity,
-                    MemoryMappedFileAccess.ReadWrite,
-                    HandleInheritability.None,
-                    leaveOpen: false);
-
-                _accessor = _mmf.CreateViewAccessor(0, _capacity, MemoryMappedFileAccess.Write);
-
-                // Acquire the pointer once and cache it for reuse.
-                _accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref _basePtr);
+                Map(checked(_position + _growthSize));
+                AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
             }
             catch
             {
-                // Ensure cleanup happens on failure during initialization.
-                Dispose(true);
+                Close();
                 throw;
             }
         }
     }
 
-    private void CloseMemoryMapped()
+    private static MemoryMappedFile CreateMapping(FileStream file, long capacity) =>
+        MemoryMappedFile.CreateFromFile(file, null, capacity, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, true);
+
+    private void Map(long capacity)
     {
-        lock (_lock)
-        {
-            InternalFlush();
-            var wasOpen = false;
-            // Release the pointer FIRST, while the accessor is still valid.
-            if (_basePtr != null && _accessor != null)
-            {
-                _accessor.SafeMemoryMappedViewHandle.ReleasePointer();
-                _basePtr = null;
-                wasOpen = true;
-            }
-
-            if (_accessor != null)
-            {
-                if (_unflushedBytes > 0) _accessor.Flush();
-                _accessor.Dispose();
-                _accessor = null;
-            }
-
-            if (_mmf != null)
-            {
-                _mmf.Dispose();
-                _mmf = null;
-            }
-
-            // Truncate the file to the actual log length (_position)
-            if (!wasOpen) return;
-
-            using var fs = new FileStream(_filePath!, FileMode.Open, FileAccess.Write, FileShare.Read);
-            fs.SetLength(_position);
-        }
+        _mmf = _mappingFactory(_file!, capacity);
+        _accessor = _mmf.CreateViewAccessor(0, capacity, MemoryMappedFileAccess.ReadWrite);
+        _accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref _basePtr);
+        _basePtr += _accessor.PointerOffset;
+        _capacity = capacity;
     }
 
-    private void CheckFlushThreshold()
+    private void Unmap()
     {
-        if (_unflushedBytes < Constants.FlushThreshold)
-            return;
+        if (_basePtr != null)
+        {
+            _accessor!.SafeMemoryMappedViewHandle.ReleasePointer();
+            _basePtr = null;
+        }
+        _accessor?.Dispose();
+        _accessor = null;
+        _mmf?.Dispose();
+        _mmf = null;
+        _capacity = 0;
+    }
 
+    internal void OnProcessExit(object? sender, EventArgs e) => Close();
+
+    public void Close()
+    {
         lock (_lock)
         {
-            if (_unflushedBytes >= Constants.FlushThreshold)
+            if (_file == null) return;
+            AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+            try { _accessor?.Flush(); }
+            finally
             {
-                InternalFlush();
-            }
-
-            if (_position >= _remapAt)
-            {
-                CheckRemap();
+                Unmap();
+                try { _file.SetLength(_position); }
+                finally { _file.Dispose(); _file = null; _unflushedBytes = 0; }
             }
         }
     }
 
-    private void CheckRemap()
+    public void Dispose()
     {
-        if (_position < _remapAt)
-            return;
-
-        lock (_lock)
-        {
-            if (_position < _remapAt)
-                return;
-
-            CloseMemoryMapped();
-            var size = GetMemoryMappedFileAllocationSize(_filePath!);
-            OpenMemoryMapped(_filePath!, size);
-        }
+        Close();
+        GC.SuppressFinalize(this);
     }
 
     public void Flush()
     {
         lock (_lock)
         {
-            InternalFlush();
+            _accessor?.Flush();
+            _unflushedBytes = 0;
         }
     }
 
-    private void InternalFlush()
+    #pragma warning disable CA1034, CA1815 // Disposable scope token, not a value object.
+    public readonly struct ScopedLockToken(Lock gate) : IDisposable
     {
-        _accessor?.Flush();
-        _unflushedBytes = 0;
+        public void Dispose() => gate.Exit();
     }
 
-    #endregion
+    #pragma warning restore CA1034, CA1815
 
-    // String writing
-    [Experimental(Constants.ExperimentalAllocString)]
-    public void Write(string data)
+    /// <summary>Hold the logger's lock across multiple writes. Dispose on the acquiring thread; do not copy the token.</summary>
+    public ScopedLockToken AcquireScopedLock()
     {
-        if (string.IsNullOrEmpty(data)) return;
-        Write(data.AsSpan()); // Create a span view of the string (no allocation)
+        _lock.Enter();
+        return new ScopedLockToken(_lock);
     }
 
-    [Experimental(Constants.ExperimentalAllocString)]
+    // Only called while holding the gate. Remapping is a cold path and may allocate.
+    private Span<byte> Reserve(int length)
+    {
+        if (_basePtr == null) throw new InvalidOperationException("Logger is not open.");
+        long end = checked(_position + length);
+        if (end > _capacity)
+        {
+            long capacity = Math.Max(end, checked(_capacity + _growthSize));
+            _accessor!.Flush();
+            Unmap();
+            try { Map(capacity); }
+            catch { Close(); throw; }
+        }
+        return new Span<byte>(_basePtr + _position, length);
+    }
+
+    private void Advance(int length)
+    {
+        _position += length;
+        _unflushedBytes += length;
+        if (_flushThreshold != 0 && _unflushedBytes >= _flushThreshold)
+        {
+            _accessor!.Flush();
+            _unflushedBytes = 0;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Write(ReadOnlySpan<byte> data) => InternalWrite(data);
+
+    public void WriteSpace() => InternalWrite(" "u8);
+
+    private void InternalWrite(ReadOnlySpan<byte> data)
+    {
+        lock (_lock)
+        {
+            data.CopyTo(Reserve(data.Length));
+            Advance(data.Length);
+        }
+    }
+
+    public void Write(string? data) => Write(data.AsSpan());
+
+    /// <summary>Encode directly into the mapped file, without a temporary buffer or array pool.</summary>
     public void Write(ReadOnlySpan<char> data)
     {
-        if (data.IsEmpty) return;
-
-        // Calculate required size for the UTF-8 destination buffer
-        var byteCount = Encoding.UTF8.GetByteCount(data);
-
-        // STRATEGY 1: Use the stack for small buffers
-        if (byteCount <= Constants.MaxStackAllocSize)
+        lock (_lock)
         {
-            Span<byte> buffer = stackalloc byte[byteCount]; // Allocation on the STACK
-            Encoding.UTF8.GetBytes(data, buffer);           // Perform transformation
-            InternalWrite(buffer);                             // Write the result
-        }
-        else // STRATEGY 2: Use the pool for large buffers
-        {
-            byte[] rentedArray = ArrayPool<byte>.Shared.Rent(byteCount); // Rent from POOL
-            try
-            {
-                Span<byte> buffer = rentedArray.AsSpan(0, byteCount);
-                Encoding.UTF8.GetBytes(data, buffer);
-                InternalWrite(buffer);
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(rentedArray); // Return to pool for reuse
-            }
+            int count = Encoding.UTF8.GetByteCount(data);
+            int written = Encoding.UTF8.GetBytes(data, Reserve(count));
+            Advance(written);
         }
     }
 
+    /// <summary>Append a completed binary record in one atomic write.</summary>
+    public void WriteRecord(in BinaryLogRecord record)
+    {
+        var payload = record.WrittenSpan;
+        if (payload.Length < 12) throw new ArgumentException("Record is not initialized.", nameof(record));
+        lock (_lock)
+        {
+            int count = checked(payload.Length + 4);
+            var destination = Reserve(count);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(destination, payload.Length);
+            payload.CopyTo(destination[4..]);
+            Advance(count);
+        }
+    }
 
+    public void WriteDateTimeStamp() => WriteDateTimeStamp(DateTime.UtcNow);
     // --- Core Data Writing Methods ---
 
     #region Integral Type Overloads
@@ -406,8 +288,7 @@ public unsafe class Logger
 
     #region Other Primitive Types
 
-    public void Write(bool data) => InternalWrite(data ? TrueBytes.Span : FalseBytes.Span);
-    [Experimental(Constants.ExperimentalAllocString)]
+    public void Write(bool data) => InternalWrite(data ? "True"u8 : "False"u8);
     public void Write(char data)
     {
         Span<char> charSpan = stackalloc char[1];
@@ -417,9 +298,9 @@ public unsafe class Logger
 
     public void Write(EndPoint endPoint)
     {
-        Span<byte> buffer = stackalloc byte[64]; // Allocate a buffer large enough for most endpoints
-        EndPointFormatter.WriteEndPointAscii(endPoint, buffer);
-        InternalWrite(buffer.Slice(0, buffer.IndexOf((byte)0))); // Write only the used portion
+        Span<byte> buffer = stackalloc byte[1024]; // Allocate a buffer large enough for most endpoints
+        int written = EndPointFormatter.WriteEndPointAscii(endPoint, buffer); // exact byte count
+        InternalWrite(buffer[..written]); // Write only the used portion
     }
 
     #endregion
@@ -499,11 +380,22 @@ public unsafe class Logger
     #region WriteLine Overloads
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void WriteLine() => InternalWrite(NewLineBytes.Span);
+    public void WriteLine() => InternalWrite(NewLineBytes);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    [Experimental(Constants.ExperimentalAllocString)]
-    public void WriteLine(string data) { using (AcquireScopedLock()) { Write(data); WriteLine(); } }
+    public void WriteLine(string? data) => WriteLine(data.AsSpan());
+    public void WriteLine(ReadOnlySpan<char> data)
+    {
+        lock (_lock)
+        {
+            int count = Encoding.UTF8.GetByteCount(data);
+            int total = checked(count + NewLineBytes.Length);
+            var destination = Reserve(total);
+            Encoding.UTF8.GetBytes(data, destination);
+            NewLineBytes.CopyTo(destination[count..]);
+            Advance(total);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteLine(byte data) { using (AcquireScopedLock()) { Write(data); WriteLine(); } }
@@ -542,22 +434,29 @@ public unsafe class Logger
     public void WriteLine(bool data) { using (AcquireScopedLock()) { Write(data); WriteLine(); } }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    [Experimental(Constants.ExperimentalAllocString)]
     public void WriteLine(char data) { using (AcquireScopedLock()) { Write(data); WriteLine(); } }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void WriteLine(ReadOnlySpan<byte> data) { using (AcquireScopedLock()) { Write(data); WriteLine(); } }
+    public void WriteLine(ReadOnlySpan<byte> data)
+    {
+        lock (_lock)
+        {
+            int total = checked(data.Length + NewLineBytes.Length);
+            var destination = Reserve(total);
+            data.CopyTo(destination);
+            NewLineBytes.CopyTo(destination[data.Length..]);
+            Advance(total);
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteLine(EndPoint data) { using (AcquireScopedLock()) { Write(data); WriteLine(); } }
 
     #endregion
-    #endregion
     /// <summary>
     /// Returns the current content of the log file without closing it.
     /// Useful for testing and monitoring.
     /// </summary>
-    [Experimental(Constants.ExperimentalAllocString)]
     public string ReadCurrentContent()
     {
         lock (_lock)
@@ -565,8 +464,8 @@ public unsafe class Logger
             if (_basePtr == null || _position == 0)
                 return string.Empty;
 
-            InternalFlush(); // Ensure all content is flushed
-            return Encoding.UTF8.GetString(new ReadOnlySpan<byte>(_basePtr, (int)_position));
+
+            return Encoding.UTF8.GetString(new ReadOnlySpan<byte>(_basePtr, checked((int)_position)));
         }
     }
 

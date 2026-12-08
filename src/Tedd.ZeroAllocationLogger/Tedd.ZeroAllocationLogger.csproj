@@ -1,21 +1,21 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFrameworks>net9.0;net10.0</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 
-    <Description>Zero allocation file logger.</Description>
+    <Description>High-throughput thread-safe memory-mapped UTF-8 and structured binary file logging with allocation-free steady-state writes.</Description>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
-    <PackageTags>logging;logger;zero-allocation;fast</PackageTags>
-    <PackageReleaseNotes>Initial release</PackageReleaseNotes>
-    <Version>1.0.2</Version>
+    <PackageTags>logging;logger;zero-allocation;structured;binary;memory-mapped;high-throughput;utf8</PackageTags>
+    <PackageReleaseNotes>Safe concurrent writes, direct UTF-8 encoding, configurable mapping growth, and compact binary records.</PackageReleaseNotes>
+    <Version>2.0.0</Version>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <PackageProjectUrl>https://github.com/tedd/Tedd.ZeroAllocationLogger</PackageProjectUrl>
     <RepositoryUrl>https://github.com/tedd/Tedd.ZeroAllocationLogger.git</RepositoryUrl>
 
-    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
+    <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
     <RepositoryType>git</RepositoryType>
     <Authors>tedd</Authors>
     <Company>Tedd Hansen</Company>
@@ -39,4 +39,5 @@
     </None>
   </ItemGroup>
 
+  <ItemGroup><PackageReference Include="Tedd.SpanUtils" Version="2.0.0" /></ItemGroup>
 </Project>

@@ -1,4 +1,4 @@
-﻿using System.Net;
+using System.Net;
 
 #pragma warning disable LOGSTRING
 
@@ -233,5 +233,46 @@ public class StaticLoggerTests : IDisposable
         var data = File.ReadAllLines(_testFileName);
         Assert.True(data.Length > 0);
         Assert.Contains(ep.ToString(), data[0]);
+    }
+    [Fact]
+    public void AllFacadeOverloads()
+    {
+        Log.Open(_testFileName);
+        Assert.True(Log.IsOpen);
+        Log.WriteSpace();
+        Log.Write("text");
+        Log.Write("span".AsSpan());
+        Log.Write((byte)1);
+        Log.Write((sbyte)-1);
+        Log.Write((short)-2);
+        Log.Write((ushort)2);
+        Log.Write(3);
+        Log.Write(3u);
+        Log.Write(4L);
+        Log.Write(4UL);
+        Log.Write(1.5f);
+        Log.Write(2.5);
+        Log.Write(3.5m);
+        Log.Write(true);
+        Log.Write('x');
+        Log.Write(new DnsEndPoint("host", 80));
+        Log.WriteDateTimeStamp();
+        Log.WriteLine("chars".AsSpan());
+        Log.WriteLine((sbyte)-2);
+        Log.WriteLine((short)-3);
+        Log.WriteLine((ushort)4);
+        Log.WriteLine(5u);
+        Log.WriteLine(6L);
+        Log.WriteLine(7UL);
+        Log.WriteLine(8.5);
+        Log.WriteLine(9.5m);
+        Log.WriteLine('z');
+        Span<byte> bytes = stackalloc byte[32];
+        var record = new BinaryLogRecord(bytes, 1, 42);
+        long before = Log.Length;
+        Log.WriteRecord(in record);
+        Assert.Equal(before + 16, Log.Length);
+        Log.Dispose();
+        Assert.False(Log.IsOpen);
     }
 }

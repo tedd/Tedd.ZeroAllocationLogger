@@ -1,7 +1,7 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
@@ -9,10 +9,10 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="coverlet.collector" Version="6.0.2" />
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <PackageReference Include="coverlet.collector" Version="6.0.4" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.11.0" />
     <PackageReference Include="xunit" Version="2.9.2" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" PrivateAssets="all" GeneratePathProperty="true" />
   </ItemGroup>
 
   <ItemGroup>
@@ -20,9 +20,10 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="..\Tedd.ZeroAllocationLogger\**\*.cs" Exclude="..\Tedd.ZeroAllocationLogger\bin\**\*;..\Tedd.ZeroAllocationLogger\obj\**\*">
-      <Link>Tedd.ZeroAllocationLogger\%(RecursiveDir)%(Filename)%(Extension)</Link>
-    </Compile>
+    <ProjectReference Include="../Tedd.ZeroAllocationLogger/Tedd.ZeroAllocationLogger.csproj" />
   </ItemGroup>
 
+  <Target Name="CopyXunitAdapter" AfterTargets="Build" Condition="'$(IsCrossTargetingBuild)' != 'true' And '$(Pkgxunit_runner_visualstudio)' != ''">
+    <Copy SourceFiles="$(Pkgxunit_runner_visualstudio)/build/net8.0/xunit.runner.visualstudio.testadapter.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

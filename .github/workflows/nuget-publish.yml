@@ -26,7 +26,16 @@ jobs:
             9.0.x
             10.0.x
       - name: Test
-        run: dotnet test src/Tedd.ZeroAllocationLogger.Tests/Tedd.ZeroAllocationLogger.Tests.csproj --configuration Release
+        shell: pwsh
+        run: |
+          dotnet test src/Tedd.ZeroAllocationLogger.Tests/Tedd.ZeroAllocationLogger.Tests.csproj --configuration Release --collect "XPlat Code Coverage" --logger trx --results-directory artifacts/tests
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
+          $report = Get-ChildItem artifacts/tests -Recurse -Filter coverage.cobertura.xml | Select-Object -First 1
+          if (-not $report) { throw 'Coverage report missing.' }
+          [xml]$coverage = Get-Content $report.FullName
+          if ([int]$coverage.coverage.'lines-valid' -eq 0 -or [double]$coverage.coverage.'line-rate' -ne 1 -or [double]$coverage.coverage.'branch-rate' -ne 1) {
+            throw 'Full line and branch coverage required.'
+          }
       - name: Pack
         run: dotnet pack src/Tedd.ZeroAllocationLogger/Tedd.ZeroAllocationLogger.csproj -c Release -o artifacts/packages -p:GeneratePackageOnBuild=false -p:IncludeSymbols=true -p:SymbolPackageFormat=snupkg
       - uses: actions/upload-artifact@v4
